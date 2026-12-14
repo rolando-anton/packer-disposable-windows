@@ -1,0 +1,7 @@
+{
+    "_comment": "Windows 11 Enterprise Evaluation en-us x64, 21H2 build 22000.318 (Updated Nov 2021). SHA256 matches both Microsoft's official Hash Values PDF and rg-adguard's listing for this exact file.",
+    "name": "windows-11",
+    "iso_checksum_type": "sha256",
+    "iso_checksum": "684BC16ADBD792EF2F7810158A3F387F23BF95E1AEE5F16270C5B7F56DB753B6",
+    "iso_url": "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/22000.318.211104-1236.co_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso"
+}
