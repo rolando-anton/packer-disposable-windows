@@ -74,8 +74,8 @@
         <OSImage>
           <InstallFrom>
             <MetaData wcm:action="add">
-              <Key>/IMAGE/NAME </Key>
-              <Value>Windows 11 Enterprise Evaluation</Value>
+              <Key>/IMAGE/INDEX</Key>
+              <Value>1</Value>
             </MetaData>
           </InstallFrom>
           <InstallTo>
