@@ -13,8 +13,8 @@
       "iso_urls": [ "{{ user `iso_url` }}" ],
       "output_directory": "output-{{user `name`}}",
       "qemuargs": [[ "-m", "4096M" ],[ "-cpu", "host" ],[ "-m", "{{ user `memory` }}" ],[ "-smp", "cpus={{ user `cpus`}}" ]],
-      "shutdown_command": "C:\\Windows\\packer\\shutdown.bat",
-      "shutdown_timeout": "1h",
+      "shutdown_command": "shutdown /s /t 10 /f",
+      "shutdown_timeout": "20m",
       "vm_name": "{{user `name`}}",
       "communicator": "winrm",
       "winrm_insecure": "true",
@@ -43,8 +43,8 @@
       "folder": "{{user `vsphere-folder`}}",
       "guest_os_type": "windows9Server64Guest",
       "insecure_connection": "true",
-      "shutdown_command": "C:\\Windows\\packer\\shutdown.bat",
-      "shutdown_timeout": "1h",
+      "shutdown_command": "shutdown /s /t 10 /f",
+      "shutdown_timeout": "20m",
       "iso_checksum": "{{ user `iso_checksum_type` }}:{{ user `iso_checksum` }}",
       "iso_paths": [ "[] /vmimages/tools-isoimages/windows.iso" ],
       "iso_urls": [ "{{ user `iso_url` }}" ],
@@ -117,6 +117,10 @@
     },
     {
       "script": "scripts/cleanup.ps1",
+      "type": "powershell"
+    },
+    {
+      "script": "scripts/sysprep-eval.ps1",
       "type": "powershell"
     }
 
