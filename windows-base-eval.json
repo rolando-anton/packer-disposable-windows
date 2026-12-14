@@ -88,7 +88,7 @@
     },
     {
       "type": "file",
-      "sources": [ "autounattend/sysprep/unattended.xml","scripts/shutdown.bat","scripts/install_aws_components.ps1","scripts/uninstall-vmwaretools.ps1","scripts/SetupComplete_noaws.cmd","scripts/SetupComplete_aws.cmd"],
+      "sources": [ "autounattend/sysprep/unattended.xml","scripts/shutdown.bat","scripts/install_aws_components.ps1","scripts/uninstall-vmwaretools.ps1","scripts/SetupComplete_noaws.cmd","scripts/SetupComplete_aws.cmd","scripts/rearm-eval.ps1"],
       "destination": "C:\\Windows\\packer\\"
     },
     {
@@ -103,6 +103,17 @@
 	      "if ($Env:AWS -eq \"true\" ) { . C:\\Windows\\packer\\install_aws_components.ps1}",
 	      "if ($Env:AWS -eq \"true\" ) { Copy-Item -Path C:\\Windows\\packer\\SetupComplete_aws.cmd C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd } else { choco install bginfo ; Copy-Item -Path C:\\Windows\\packer\\SetupComplete_noaws.cmd C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd}"
       ]
+    },
+    {
+      "inline": [
+        "Write-Host \"Registering RearmWindowsEval startup task (keeps the evaluation alive forever)\"",
+        "$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\packer\\rearm-eval.ps1'",
+        "$trigger = New-ScheduledTaskTrigger -AtStartup",
+        "$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
+        "$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries",
+        "Register-ScheduledTask -TaskName 'RearmWindowsEval' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force"
+      ],
+      "type": "powershell"
     },
     {
       "script": "scripts/cleanup.ps1",
