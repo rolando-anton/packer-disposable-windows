@@ -42,7 +42,7 @@ Write-Host '== Pre-sysprep cleanup (surgical: only unprovisioned per-user Store 
 #    Stopping them makes generalize complete in minutes.
 $svc = 'wuauserv','bits','dosvc','AppXSvc','ClipSVC','wlidsvc','InstallService'
 foreach ($s in $svc) {
-    try { Stop-Service -Name $s -Force -ErrorAction Stop; Write-Host "  stopped: $s" } catch { Write-Host "  (skip $s: $($_.Exception.Message))" }
+    try { Stop-Service -Name $s -Force -ErrorAction Stop; Write-Host "  stopped: $s" } catch { Write-Host "  (skip ${s}: $($_.Exception.Message))" }
 }
 foreach ($s in 'wuauserv','dosvc','InstallService') {
     try { Set-Service -Name $s -StartupType Disabled -ErrorAction Stop } catch {}
