@@ -36,8 +36,8 @@
       "efi_boot": true,
       "efi_firmware_code": "/usr/share/OVMF/OVMF_CODE_4M.fd",
       "efi_firmware_vars": "/usr/share/OVMF/OVMF_VARS_4M.fd",
-      "shutdown_command": "shutdown /s /t 10 /f",
-      "shutdown_timeout": "20m",
+      "shutdown_command": "C:\\Windows\\System32\\Sysprep\\Sysprep.exe /generalize /oobe /shutdown /unattend:C:\\Windows\\packer\\unattended.xml",
+      "shutdown_timeout": "35m",
       "vm_name": "{{user `name`}}",
       "communicator": "winrm",
       "winrm_insecure": "true",
@@ -69,8 +69,8 @@
       "folder": "{{user `vsphere-folder`}}",
       "guest_os_type": "windows9Server64Guest",
       "insecure_connection": "true",
-      "shutdown_command": "shutdown /s /t 10 /f",
-      "shutdown_timeout": "20m",
+      "shutdown_command": "C:\\Windows\\System32\\Sysprep\\Sysprep.exe /generalize /oobe /shutdown /unattend:C:\\Windows\\packer\\unattended.xml",
+      "shutdown_timeout": "35m",
       "iso_checksum": "{{ user `iso_checksum_type` }}:{{ user `iso_checksum` }}",
       "iso_paths": [
         "[] /vmimages/tools-isoimages/windows.iso"

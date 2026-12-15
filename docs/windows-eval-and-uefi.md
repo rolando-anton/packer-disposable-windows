@@ -184,24 +184,41 @@ different bugs.
 ```
 
 With the NIC persisted, every provider returns immediately and **generalize completes
-in ~30 s** (`Sysprep_succeeded.tag` created, exit 0, `GeneralizationState=7`). For a
-builder-KVM -> appliance-KVM golden (same virtio hardware) persisting device installs is
-also desirable. `sysprep-eval.ps1` hard-requires this flag and aborts if it is missing.
+in ~30 s**. For a builder-KVM -> appliance-KVM golden (same virtio hardware) persisting
+device installs is also desirable. `scripts/sysprep-eval.ps1` is **cleanup-only** (appx
++ MDM prep) and hard-requires this flag; it does NOT run sysprep.
 
-Secondary: a false "hang" also came from running sysprep synchronously inside a WinRM
-provisioner — when PnP *did* tear the NIC down, WinRM died and packer waited on a dead
-channel until `winrm_timeout`. With `PersistAllDeviceInstalls=true` the NIC (and WinRM)
-survive, so the synchronous provisioner path works again.
+### 3. Run sysprep from `shutdown_command`, with `/shutdown` (not `/quit`, not a provisioner)
+This is where the golden is actually captured correctly, and it is easy to get wrong:
 
-### Success criterion
-Authoritative success is `sysprep exit 0 AND GeneralizationState=7`. The
-`SYSPRP BCD: BiUpdateEfiEntry/BiExport* ... c000000d` lines in `setuperr.log` are a
-benign BCD->EFI-NVRAM export warning on the qemu/OVMF build and are **not** fatal.
+- **`/quit` is not enough.** `Sysprep.exe /generalize /oobe /quit` generalizes
+  (`GeneralizationState` advances) but does NOT arm the OOBE reseal: the captured disk
+  has `SetupType=0`, `CmdLine=""`, `State.ini=IMAGE_STATE_COMPLETE` — the clone boots
+  straight to the desktop and the SID + eval are NOT reset. Only `/shutdown` writes the
+  reseal state on the way down.
+- **Sysprep cannot run in a provisioner with `/shutdown`**, because it powers the VM off
+  mid-provisioner and packer fails the build. It must be the builder's `shutdown_command`:
+  `Sysprep.exe /generalize /oobe /shutdown /unattend:C:\Windows\packer\unattended.xml`
+  (shutdown_timeout 35m). Packer then waits for the qemu power-off, not for WinRM.
+
+### Success criterion — verify the captured disk, not just the live run
+A correctly generalized golden has, read offline from the SYSTEM hive + State.ini:
+`GeneralizationState` in {4,7}, **`SetupType=2`**, **`CmdLine=oobe\windeploy.exe`**,
+**`State.ini=IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE`**, and `Sysprep_succeeded.tag`
+present. `SetupType=2` + `windeploy.exe` is the decisive pair (the clone runs OOBE on
+next boot). The `SYSPRP BCD: BiUpdateEfiEntry/BiExport* ... c000000d` lines in
+`setuperr.log` are a benign BCD->EFI-NVRAM export warning on the qemu/OVMF build and are
+**not** fatal.
 
 ### Diagnosing a golden offline (no boot)
 ```
 sudo qemu-nbd --read-only --connect=/dev/nbdN output/<golden>.qcow2
 sudo mount -t ntfs-3g -o ro,norecover /dev/nbdNp3 /mnt/win
 cat /mnt/win/Windows/System32/Sysprep/Panther/setupact.log   # last provider reached
-cat /mnt/win/Windows/Setup/State/State.ini                   # IMAGE_STATE_UNDEPLOYABLE = interrupted
+cat /mnt/win/Windows/Setup/State/State.ini                   # want IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE
+# decisive: read the SYSTEM hive offline (apt-get install libhivex-bin)
+H=/mnt/win/Windows/System32/config/SYSTEM
+sudo hivexget $H '\Setup' SetupType        # want 2 (0 = clone boots to desktop, NOT reset)
+sudo hivexget $H '\Setup' CmdLine          # want oobe\windeploy.exe
+sudo hivexget $H '\Setup\Status\SysprepStatus' GeneralizationState
 ```
