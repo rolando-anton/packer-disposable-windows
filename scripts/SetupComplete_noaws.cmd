@@ -8,4 +8,5 @@ powercfg -Change -monitor-timeout-dc 0
 powercfg -hibernate OFF
 dism.exe /online /cleanup-image /scanhealth
 dism.exe /online /cleanup-image /restorehealth
-rd /S /Q "C:\Windows\packer\"
+del /Q "C:\Windows\packer\SetupComplete_aws.cmd" "C:\Windows\packer\SetupComplete_noaws.cmd" >nul 2>&1
+rem rearm-eval.ps1 preserved for perpetual eval

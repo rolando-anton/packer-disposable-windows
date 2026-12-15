@@ -274,3 +274,10 @@ packer build -only=vsphere-iso -var-file=windows-10-1903-iso.json -var-file=wind
 ```
 
 This will build an AWS ready AMI and will upload it using the included Packer plugin into your AWS account, after the process finish you will be able to deploy the image from your custom AMI images into EC2.
+
+## Documentation
+
+- [docs/windows-eval-and-uefi.md](docs/windows-eval-and-uefi.md) — UEFI/GPT goldens
+  (Packer >= 1.7 + OVMF), the perpetual-eval rearm task and its two fixed bugs, and why
+  deployed VMs on a Fabric Studio / FortiPoC appliance need KMS activation rather than
+  rearm.

@@ -1,62 +1,68 @@
 <#
-  rearm-eval.ps1 — keep a Windows Evaluation image alive forever.
+  rearm-eval.ps1 — keep a Windows Evaluation image alive forever, WITHOUT a boot loop.
 
-  Runs at every boot (scheduled task "RearmWindowsEval", SYSTEM). Checks the
-  evaluation grace period; when it is below the threshold (or already expired):
-    1. Sets HKLM\...\SoftwareProtectionPlatform\SkipRearm = 1 so the upcoming
-       rearm does NOT consume the limited rearm count — this is the "reset the
-       rearm counter" trick, so the image can be rearmed indefinitely.
-    2. Runs slmgr /rearm.
-    3. Reboots once to apply.
-  When plenty of time is left it does nothing (so a normal boot is untouched —
-  no reboot loop).
+  Registered as scheduled task "RearmWindowsEval" (SYSTEM) with a start delay so
+  the Software Protection service has populated the licensing WMI before this runs.
+  It rearms ONLY when the evaluation window is genuinely short.
 
-  Works the same on Windows 10/11 Enterprise Evaluation and Windows Server
-  Evaluation (2016/2019/2022): identical SLMGR + SoftwareProtectionPlatform
-  mechanism.
+  Loop-safety: at early boot GracePeriodRemaining reads 0 before the service
+  evaluates it. This script waits for a VALID reading, NEVER reboots on a 0
+  reading, and keeps a cooldown marker so it can never reboot more than once
+  per hour even in pathological cases.
 #>
-
 $ErrorActionPreference = "Stop"
-$LogDir = "C:\Windows\packer"
-$Log    = Join-Path $LogDir "rearm-eval.log"
-if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+$Dir  = "C:\Windows\packer"
+$Log  = Join-Path $Dir "rearm-eval.log"
+$Mark = Join-Path $Dir "last-rearm.txt"
+if (-not (Test-Path $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
 function Log($m) { "{0}  {1}" -f (Get-Date -Format s), $m | Out-File -Append -Encoding utf8 $Log }
 
-# Rearm when fewer than this many days of evaluation remain.
 $ThresholdDays = 2
+$appId = "55c92734-d682-4d71-983e-d6ec3f16059f"
+function Get-WinSlp {
+  Get-CimInstance -ClassName SoftwareLicensingProduct `
+    -Filter "ApplicationID='$appId' AND PartialProductKey IS NOT NULL" |
+    Where-Object { $_.Description -match "Windows" } | Select-Object -First 1
+}
 
 try {
-    # Windows OS licensing product (well-known ApplicationID), with a product key installed.
-    $p = Get-CimInstance -ClassName SoftwareLicensingProduct `
-            -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" |
-         Where-Object { $_.Description -match 'Windows' } |
-         Select-Object -First 1
-
-    if (-not $p) { Log "No licensed Windows product found (not an eval build?); nothing to do."; exit 0 }
-
-    $minsLeft = [int]$p.GracePeriodRemaining
-    $daysLeft = [math]::Round($minsLeft / 1440, 1)
-    Log ("GracePeriodRemaining={0} min ({1} days), LicenseStatus={2}" -f $minsLeft, $daysLeft, $p.LicenseStatus)
-
-    # LicenseStatus 1 = Licensed with lots of time; only act when the eval window is short/expired.
-    if ($minsLeft -gt ($ThresholdDays * 1440)) {
-        Log ("{0} days left (> {1}); no rearm needed." -f $daysLeft, $ThresholdDays)
-        exit 0
+  # Cooldown: never rearm+reboot more than once per hour (hard loop guard).
+  if (Test-Path $Mark) {
+    $last = Get-Content $Mark -ErrorAction SilentlyContinue | Select-Object -First 1
+    $lastDt = [datetime]::MinValue
+    if ([datetime]::TryParse($last, [ref]$lastDt)) {
+      if (((Get-Date) - $lastDt).TotalMinutes -lt 60) { Log "Rearmed <60 min ago; skipping (loop guard)."; exit 0 }
     }
+  }
 
-    # SkipRearm=1 -> the next /rearm does NOT decrement the remaining rearm count.
-    $spp = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform"
-    New-ItemProperty -Path $spp -Name "SkipRearm" -Value 1 -PropertyType DWord -Force | Out-Null
-    Log "Set SkipRearm=1 (rearm count will not be consumed)."
+  # Wait up to 90s for a usable licensing reading.
+  $p = $null; $minsLeft = 0
+  for ($i = 0; $i -lt 18; $i++) {
+    $p = Get-WinSlp
+    if ($p) {
+      $minsLeft = [int]$p.GracePeriodRemaining
+      if ($minsLeft -gt 0 -or $p.LicenseStatus -eq 5) { break }
+    }
+    Start-Sleep -Seconds 5
+  }
 
-    Log "Running slmgr /rearm ..."
-    $out = & cscript //nologo "$env:SystemRoot\System32\slmgr.vbs" /rearm 2>&1
-    Log ("slmgr /rearm output: " + (($out | Out-String).Trim()))
+  if (-not $p) { Log "No licensed Windows product found; nothing to do."; exit 0 }
+  $daysLeft = [math]::Round($minsLeft / 1440, 1)
+  Log ("GracePeriodRemaining={0} min ({1} days), LicenseStatus={2}" -f $minsLeft, $daysLeft, $p.LicenseStatus)
 
-    Log "Rearm applied; rebooting in 15s."
-    & shutdown.exe /r /t 15 /c "Rearming Windows evaluation period" | Out-Null
+  # Never act on an unreadable/zero grace unless the status is explicitly expired (5).
+  if ($minsLeft -le 0 -and $p.LicenseStatus -ne 5) { Log "Grace unreadable (0) and not expired; skip (avoid loop)."; exit 0 }
+
+  # Plenty of time left -> nothing to do.
+  if ($minsLeft -gt ($ThresholdDays * 1440)) { Log ("{0} days left; no rearm needed." -f $daysLeft); exit 0 }
+
+  # Short/expired -> rearm without consuming the rearm count, then reboot once.
+  $spp = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform"
+  New-ItemProperty -Path $spp -Name "SkipRearm" -Value 1 -PropertyType DWord -Force | Out-Null
+  (Get-Date).ToString("s") | Out-File -Encoding ascii $Mark
+  $out = & cscript //nologo "$env:SystemRoot\System32\slmgr.vbs" /rearm 2>&1
+  Log ("slmgr /rearm: " + (($out | Out-String).Trim()))
+  Log "Rearm applied; rebooting in 15s."
+  & shutdown.exe /r /t 15 /c "Rearming Windows evaluation period" | Out-Null
 }
-catch {
-    Log ("ERROR: " + $_.Exception.Message)
-    exit 1
-}
+catch { Log ("ERROR: " + $_.Exception.Message); exit 1 }

@@ -7,3 +7,7 @@ aws-creds.json
 *.vmdk
 output*
 **/gcp.json
+
+# virtio driver blobs (downloaded by virtio-win-drivers.sh)
+*.vfd
+floppy/drivers/
