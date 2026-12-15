@@ -4,16 +4,22 @@
 # logs stream to the packer console.
 #
 # Root cause of the appliance "Windows License is expired" (0xC004F00F):
-# sysprep /generalize failed with 0x3cf2 because packages (notably
-# Microsoft.DesktopAppInstaller / winget) were "installed for a user but not
-# provisioned for all users", and the old script silently fell back to an OOBE
-# reseal WITHOUT /generalize -> non-generalized golden -> hardware-ID binding
-# kept from the builder -> licensing Notification on the Fabric Studio KVM.
+# sysprep /generalize failed with 0x3cf2 and the old script silently fell back
+# to an OOBE reseal WITHOUT /generalize -> non-generalized golden -> hardware-ID
+# binding kept from the builder -> licensing Notification on the Fabric Studio
+# KVM.
 #
-# This version removes the blocking Appx packages reliably (stops the shell
-# processes that hold them open, deprovisions first, logs the REAL error),
-# verifies the generalize actually completed (clean Panther setuperr.log), and
-# makes failure FATAL so a broken eval golden can never ship unnoticed.
+# sysprep's generalize-validate fails when a package is "installed for a user
+# but not provisioned for all users". In practice the only offender on this
+# image is Microsoft.DesktopAppInstaller (winget), which OOBE auto-updates to a
+# newer version than the provisioned one. The fix is surgical:
+#   - Remove ONLY per-user Store apps whose exact installed version is not in
+#     the provisioned set (DesktopAppInstaller).
+#   - DO NOT deprovision frameworks (VCLibs, UI.Xaml) or system packages: they
+#     are provisioned as-is and must stay that way, otherwise THEY become
+#     "installed but not provisioned" blockers (the mistake a broader cleanup
+#     made).
+# Then verify the generalize actually completed and make failure FATAL.
 
 $ErrorActionPreference = 'Stop'
 $sysprep  = Join-Path $Env:SystemRoot 'System32\Sysprep\sysprep.exe'
@@ -27,69 +33,64 @@ function Dump-PantherLogs {
     if (Test-Path "$panther\setupact.log") { Get-Content "$panther\setupact.log" -Tail 120 }
 }
 
-function Remove-AppxForAll {
-    param([string]$Label)
-    Write-Host "-- Appx removal pass: $Label --"
-    Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | ForEach-Object {
-        $fn = $_.PackageFullName
-        # Skip genuinely non-removable system packages to cut noise.
-        if ($_.NonRemovable -eq $true) { return }
-        try {
-            Remove-AppxPackage -Package $fn -AllUsers -ErrorAction Stop
-            Write-Host "  removed(allusers): $fn"
-        } catch {
-            $m1 = $_.Exception.Message
-            try {
-                Remove-AppxPackage -Package $fn -ErrorAction Stop
-                Write-Host "  removed(user): $fn"
-            } catch {
-                Write-Host "  FAILED: $fn :: $m1 || $($_.Exception.Message)"
-            }
-        }
-    }
-}
+Write-Host '== Pre-sysprep cleanup (surgical: only unprovisioned per-user Store apps) =='
 
-Write-Host '== Pre-sysprep Appx cleanup (fixes generalize 0x3cf2) =='
-
-# 1) Uninstall OneDrive (a classic per-user straggler).
+# 1) Uninstall OneDrive (classic per-user straggler).
 foreach ($od in @("$Env:SystemRoot\SysWOW64\OneDriveSetup.exe","$Env:SystemRoot\System32\OneDriveSetup.exe")) {
     if (Test-Path $od) { try { Start-Process $od -ArgumentList '/uninstall' -Wait -ErrorAction Stop } catch {} }
 }
 Get-Process OneDrive -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-# 2) Stop the shell/broker processes that keep Appx packages "in use" so
-#    Remove-AppxPackage does not fail with a sharing violation. They respawn,
-#    but the removal happens in the gap.
+# 2) Stop the shell/broker processes that keep Store apps "in use" so removal
+#    does not fail with a sharing violation. They respawn; removal happens in
+#    the gap.
 $holders = 'StartMenuExperienceHost','ShellExperienceHost','SearchApp','SearchHost',
            'RuntimeBroker','TextInputHost','AppInstaller','WinStore.App','GameBar',
-           'PhoneExperienceHost','Widgets','WidgetService','explorer'
+           'PhoneExperienceHost','Widgets','WidgetService'
 foreach ($h in $holders) {
     Get-Process -Name $h -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 Start-Sleep -Seconds 3
 
-# 3) Deprovision EVERYTHING first so provisioned/user state is consistent, then
-#    remove the per-user copies (two passes: dependents free up after pass 1).
-Write-Host 'Deprovisioning all provisioned Appx packages...'
-Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | ForEach-Object {
-    try { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction Stop; Write-Host "  deprovisioned: $($_.PackageName)" }
-    catch { Write-Host "  deprov FAILED: $($_.PackageName) :: $($_.Exception.Message)" }
+# 3) Remove ONLY per-user packages that are not frameworks, not system-signed,
+#    and whose exact installed version is NOT provisioned. That is precisely the
+#    "installed for a user but not provisioned" set that blocks generalize.
+#    Frameworks (VCLibs/UI.Xaml) stay provisioned and untouched.
+$provFFN = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).PackageName)
+$removed = 0
+Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
+    -not $_.IsFramework -and
+    -not $_.NonRemovable -and
+    $_.SignatureKind -ne 'System' -and
+    ($provFFN -notcontains $_.PackageFullName)
+} | ForEach-Object {
+    $fn = $_.PackageFullName
+    try { Remove-AppxPackage -Package $fn -AllUsers -ErrorAction Stop; Write-Host "  removed(allusers): $fn"; $removed++ }
+    catch {
+        try { Remove-AppxPackage -Package $fn -ErrorAction Stop; Write-Host "  removed(user): $fn"; $removed++ }
+        catch { Write-Host "  FAILED: $fn :: $($_.Exception.Message)" }
+    }
 }
-Remove-AppxForAll -Label 'pass 1'
-Remove-AppxForAll -Label 'pass 2'
+Write-Host "Removed $removed unprovisioned per-user package(s)."
 
 # Stop content-delivery re-install of consumer apps.
 $cd = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'
 if (!(Test-Path $cd)) { New-Item -Path $cd -Force | Out-Null }
 New-ItemProperty -Path $cd -Name 'DisableWindowsConsumerFeatures' -Value 1 -PropertyType DWord -Force | Out-Null
 
-# Report any package still "installed for a user but not provisioned" (the exact
-# generalize blocker) so the console shows whether we are clear before sysprep.
-Write-Host 'Remaining packages installed-but-not-provisioned (generalize blockers):'
-$prov = (Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).PackageName
-Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
-    $_.NonRemovable -ne $true -and ($prov -notcontains $_.PackageFullName)
-} | ForEach-Object { Write-Host "  STILL PRESENT: $($_.PackageFullName)" }
+# 4) Report any remaining installed-but-not-provisioned package (the exact
+#    generalize blocker set) so the console shows we are clear before sysprep.
+$provFFN = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).PackageName)
+$blockers = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
+    -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -ne 'System' -and
+    ($provFFN -notcontains $_.PackageFullName)
+}
+if ($blockers) {
+    Write-Host 'WARNING - still installed-but-not-provisioned (potential blockers):'
+    $blockers | ForEach-Object { Write-Host "  STILL PRESENT: $($_.PackageFullName)" }
+} else {
+    Write-Host 'No unprovisioned per-user Store apps remain (clear for generalize).'
+}
 
 # --- Run sysprep /generalize and WAIT ---
 $common = @('/oobe', '/quiet', '/quit', "/unattend:$unattend")
