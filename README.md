@@ -278,6 +278,6 @@ This will build an AWS ready AMI and will upload it using the included Packer pl
 ## Documentation
 
 - [docs/windows-eval-and-uefi.md](docs/windows-eval-and-uefi.md) — UEFI/GPT goldens
-  (Packer >= 1.7 + OVMF), the perpetual-eval rearm task and its two fixed bugs, and why
-  deployed VMs on a Fabric Studio / FortiPoC appliance need KMS activation rather than
-  rearm.
+  (Packer >= 1.7 + OVMF), the boot-time perpetual-eval reset (MAS TSforge reset extracted
+  from MAS v3.14, modes auto/always), r2 goldens + builder validation results, and KMS
+  as the alternative for Fabric Studio appliances.
