@@ -1,136 +1,94 @@
-# Reseal the image for OOBE first-boot, with a REAL /generalize.
+# Reseal the image for OOBE first-boot with a REAL /generalize.
 #
-# Runs sysprep from a PACKER PROVISIONER so its output and the Sysprep Panther
-# logs stream to the packer console.
+# Runs from a PACKER PROVISIONER so sysprep output + the Sysprep Panther logs
+# stream to the packer console.
 #
 # Root cause of the appliance "Windows License is expired" (0xC004F00F):
-# sysprep /generalize failed with 0x3cf2 and the old script silently fell back
-# to an OOBE reseal WITHOUT /generalize -> non-generalized golden -> hardware-ID
-# binding kept from the builder -> licensing Notification on the Fabric Studio
-# KVM.
+# sysprep /generalize never completed, so the golden kept its builder hardware
+# binding -> licensing Notification on the Fabric Studio KVM clones.
 #
-# sysprep's generalize-validate fails when a package is "installed for a user
-# but not provisioned for all users". In practice the only offender on this
-# image is Microsoft.DesktopAppInstaller (winget), which OOBE auto-updates to a
-# newer version than the provisioned one. The fix is surgical:
-#   - Remove ONLY per-user Store apps whose exact installed version is not in
-#     the provisioned set (DesktopAppInstaller).
-#   - DO NOT deprovision frameworks (VCLibs, UI.Xaml) or system packages: they
-#     are provisioned as-is and must stay that way, otherwise THEY become
-#     "installed but not provisioned" blockers (the mistake a broader cleanup
-#     made).
-# Then verify the generalize actually completed and make failure FATAL.
+# Two independent failures were fixed (2026-12-15):
+#   1) 0x3cf2 "installed for a user but not provisioned": a few per-user Store
+#      apps (OneDriveSync, DesktopAppInstaller, ...) block generalize-validate.
+#      Fix = surgical cleanup: remove ONLY per-user packages that are not
+#      frameworks, not system-signed, and not in the provisioned set. Do NOT
+#      deprovision frameworks (VCLibs/UI.Xaml) or system packages, or THEY
+#      become the blockers.
+#   2) multi-minute/hours HANG in the generalize providers. The real cause is
+#      the PnP generalize pass (sppnp) tearing down the NIC mid-phase; every
+#      subsequent network-touching provider (iphlpsvc, dmenrollengine, nlmsprep,
+#      slc, ...) then blocks on serial network timeouts. Fix lives in the
+#      unattend: Microsoft-Windows-PnpSysprep / PersistAllDeviceInstalls=true
+#      (see autounattend/sysprep/unattended.xml) keeps the NIC, so generalize
+#      completes in ~30s. For a builder-KVM -> appliance-KVM (same virtio) golden
+#      persisting device installs is also desirable. This script hard-requires
+#      that flag and aborts if it is missing.
+#
+# Authoritative success = sysprep exit 0 AND GeneralizationState=7. The
+# "BCD: BiUpdateEfiEntry/BiExport* ... c000000d" lines in setuperr are a benign
+# BCD->EFI NVRAM export warning on this qemu/OVMF build and are NOT fatal.
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $sysprep  = Join-Path $Env:SystemRoot 'System32\Sysprep\sysprep.exe'
 $unattend = 'C:\Windows\packer\unattended.xml'
 $panther  = Join-Path $Env:SystemRoot 'System32\Sysprep\Panther'
 
-function Dump-PantherLogs {
-    Write-Host '===== Sysprep Panther setuperr.log ====='
-    if (Test-Path "$panther\setuperr.log") { Get-Content "$panther\setuperr.log" }
-    Write-Host '===== Sysprep Panther setupact.log (tail 120) ====='
-    if (Test-Path "$panther\setupact.log") { Get-Content "$panther\setupact.log" -Tail 120 }
-}
+Write-Host '== MDM / dmenroll neutralization (belt-and-suspenders for generalize) =='
+try { Get-ScheduledTask -TaskPath '\Microsoft\Windows\EnterpriseMgmt\*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null } catch {}
+foreach ($s in 'dmwappushservice','DmEnrollmentSvc') { try { Stop-Service $s -Force -EA Stop } catch {}; try { Set-Service $s -StartupType Disabled -EA Stop } catch {} }
+$mdm='HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\MDM'
+if(!(Test-Path $mdm)){New-Item $mdm -Force|Out-Null}; New-ItemProperty $mdm -Name DisableRegistration -Value 1 -PropertyType DWord -Force|Out-Null
+
+Write-Host '== Stop servicing/Store background services so nothing re-stages mid-generalize =='
+$svc='wuauserv','bits','dosvc','AppXSvc','ClipSVC','wlidsvc','InstallService'
+foreach($s in $svc){ try{Stop-Service $s -Force -EA Stop; Write-Host "  stopped: $s"}catch{Write-Host "  (skip ${s})"} }
+foreach($s in 'wuauserv','dosvc','InstallService'){ try{Set-Service $s -StartupType Disabled -EA Stop}catch{} }
+$wu='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; if(!(Test-Path $wu)){New-Item $wu -Force|Out-Null}
+New-ItemProperty $wu -Name NoAutoUpdate -Value 1 -PropertyType DWord -Force|Out-Null
+$st='HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'; if(!(Test-Path $st)){New-Item $st -Force|Out-Null}
+New-ItemProperty $st -Name AutoDownload -Value 2 -PropertyType DWord -Force|Out-Null
+Start-Sleep 3
 
 Write-Host '== Pre-sysprep cleanup (surgical: only unprovisioned per-user Store apps) =='
-
-# 0) Stop + disable the servicing/Store background services. On a fresh Win11
-#    eval these keep running (wuauserv/dosvc/bits downloading, AppXSvc/ClipSVC
-#    staging Store apps). If any is active when sysprep runs the generalize
-#    Appx pass, generalize churns one core for 40+ min and effectively hangs.
-#    Stopping them makes generalize complete in minutes.
-$svc = 'wuauserv','bits','dosvc','AppXSvc','ClipSVC','wlidsvc','InstallService'
-foreach ($s in $svc) {
-    try { Stop-Service -Name $s -Force -ErrorAction Stop; Write-Host "  stopped: $s" } catch { Write-Host "  (skip ${s}: $($_.Exception.Message))" }
-}
-foreach ($s in 'wuauserv','dosvc','InstallService') {
-    try { Set-Service -Name $s -StartupType Disabled -ErrorAction Stop } catch {}
-}
-# Block Store auto-update + content delivery so nothing re-stages mid-generalize.
-$wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-if (!(Test-Path $wu)) { New-Item -Path $wu -Force | Out-Null }
-New-ItemProperty -Path $wu -Name 'NoAutoUpdate' -Value 1 -PropertyType DWord -Force | Out-Null
-$st = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
-if (!(Test-Path $st)) { New-Item -Path $st -Force | Out-Null }
-New-ItemProperty -Path $st -Name 'AutoDownload' -Value 2 -PropertyType DWord -Force | Out-Null
-Start-Sleep -Seconds 3
-
-# 1) Uninstall OneDrive (classic per-user straggler).
-foreach ($od in @("$Env:SystemRoot\SysWOW64\OneDriveSetup.exe","$Env:SystemRoot\System32\OneDriveSetup.exe")) {
-    if (Test-Path $od) { try { Start-Process $od -ArgumentList '/uninstall' -Wait -ErrorAction Stop } catch {} }
-}
-Get-Process OneDrive -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-
-# 2) Stop the shell/broker processes that keep Store apps "in use" so removal
-#    does not fail with a sharing violation. They respawn; removal happens in
-#    the gap.
-$holders = 'StartMenuExperienceHost','ShellExperienceHost','SearchApp','SearchHost',
-           'RuntimeBroker','TextInputHost','AppInstaller','WinStore.App','GameBar',
-           'PhoneExperienceHost','Widgets','WidgetService'
-foreach ($h in $holders) {
-    Get-Process -Name $h -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}
-Start-Sleep -Seconds 3
-
-# 3) Remove ONLY per-user packages that are not frameworks, not system-signed,
-#    and whose exact installed version is NOT provisioned. That is precisely the
-#    "installed for a user but not provisioned" set that blocks generalize.
-#    Frameworks (VCLibs/UI.Xaml) stay provisioned and untouched.
-$provFFN = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).PackageName)
-$removed = 0
-Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
-    -not $_.IsFramework -and
-    -not $_.NonRemovable -and
-    $_.SignatureKind -ne 'System' -and
-    ($provFFN -notcontains $_.PackageFullName)
-} | ForEach-Object {
-    $fn = $_.PackageFullName
-    try { Remove-AppxPackage -Package $fn -AllUsers -ErrorAction Stop; Write-Host "  removed(allusers): $fn"; $removed++ }
-    catch {
-        try { Remove-AppxPackage -Package $fn -ErrorAction Stop; Write-Host "  removed(user): $fn"; $removed++ }
-        catch { Write-Host "  FAILED: $fn :: $($_.Exception.Message)" }
-    }
+foreach($od in @("$Env:SystemRoot\SysWOW64\OneDriveSetup.exe","$Env:SystemRoot\System32\OneDriveSetup.exe")){ if(Test-Path $od){try{Start-Process $od -ArgumentList '/uninstall' -Wait -EA Stop}catch{}} }
+Get-Process OneDrive -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+$holders='StartMenuExperienceHost','ShellExperienceHost','SearchApp','SearchHost','RuntimeBroker','TextInputHost','AppInstaller','WinStore.App','GameBar','PhoneExperienceHost','Widgets','WidgetService'
+foreach($h in $holders){ Get-Process -Name $h -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue }
+Start-Sleep 3
+$provFFN=@((Get-AppxProvisionedPackage -Online -EA SilentlyContinue).PackageName); $removed=0
+Get-AppxPackage -AllUsers -EA SilentlyContinue | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -ne 'System' -and ($provFFN -notcontains $_.PackageFullName) } | ForEach-Object {
+  $fn=$_.PackageFullName
+  try{Remove-AppxPackage -Package $fn -AllUsers -EA Stop; Write-Host "  removed: $fn"; $removed++}catch{try{Remove-AppxPackage -Package $fn -EA Stop; Write-Host "  removed(user): $fn"; $removed++}catch{Write-Host "  FAILED: $fn"}}
 }
 Write-Host "Removed $removed unprovisioned per-user package(s)."
+$cd='HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; if(!(Test-Path $cd)){New-Item $cd -Force|Out-Null}
+New-ItemProperty $cd -Name DisableWindowsConsumerFeatures -Value 1 -PropertyType DWord -Force|Out-Null
 
-# Stop content-delivery re-install of consumer apps.
-$cd = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'
-if (!(Test-Path $cd)) { New-Item -Path $cd -Force | Out-Null }
-New-ItemProperty -Path $cd -Name 'DisableWindowsConsumerFeatures' -Value 1 -PropertyType DWord -Force | Out-Null
+$provFFN=@((Get-AppxProvisionedPackage -Online -EA SilentlyContinue).PackageName)
+$blockers=Get-AppxPackage -AllUsers -EA SilentlyContinue | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -ne 'System' -and ($provFFN -notcontains $_.PackageFullName) }
+if($blockers){ Write-Host 'WARNING - still installed-but-not-provisioned:'; $blockers|ForEach-Object{Write-Host "  STILL PRESENT: $($_.PackageFullName)"} } else { Write-Host 'No unprovisioned per-user Store apps remain (clear for generalize).' }
 
-# 4) Report any remaining installed-but-not-provisioned package (the exact
-#    generalize blocker set) so the console shows we are clear before sysprep.
-$provFFN = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).PackageName)
-$blockers = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
-    -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -ne 'System' -and
-    ($provFFN -notcontains $_.PackageFullName)
-}
-if ($blockers) {
-    Write-Host 'WARNING - still installed-but-not-provisioned (potential blockers):'
-    $blockers | ForEach-Object { Write-Host "  STILL PRESENT: $($_.PackageFullName)" }
-} else {
-    Write-Host 'No unprovisioned per-user Store apps remain (clear for generalize).'
+# Hard-require the unattend NIC-persist flag, or generalize would hang for hours.
+$uatext = Get-Content $unattend -Raw -EA SilentlyContinue
+if ($uatext -notmatch 'PersistAllDeviceInstalls>\s*true') {
+    throw "unattend ($unattend) missing PersistAllDeviceInstalls=true; aborting (generalize would hang on the PnP NIC teardown)."
 }
 
-# --- Run sysprep /generalize and WAIT ---
-$common = @('/oobe', '/quiet', '/quit', "/unattend:$unattend")
+Remove-Item "$panther\setupact.log","$panther\setuperr.log" -Force -EA SilentlyContinue
+
+$common=@('/oobe','/quiet','/quit',"/unattend:$unattend")
 Write-Host "Running: sysprep.exe /generalize $($common -join ' ')"
-$p = Start-Process -FilePath $sysprep -ArgumentList (@('/generalize') + $common) -Wait -PassThru
-$code = $p.ExitCode
-Write-Host "sysprep.exe returned exit code: $code"
+$p = Start-Process -FilePath $sysprep -ArgumentList (@('/generalize')+$common) -Wait -PassThru
+$code=$p.ExitCode
+$gs=(Get-ItemProperty 'HKLM:\SYSTEM\Setup\Status\SysprepStatus' -Name GeneralizationState -EA SilentlyContinue).GeneralizationState
+$tag = Test-Path (Join-Path (Split-Path $panther -Parent) 'Sysprep_succeeded.tag')
+Write-Host "sysprep exit=$code GeneralizationState=$gs Sysprep_succeeded.tag=$tag"
+Write-Host '===== setuperr (informational; BCD c000000d is benign) ====='
+if(Test-Path "$panther\setuperr.log"){ Get-Content "$panther\setuperr.log" }
 
-$genState = (Get-ItemProperty -Path 'HKLM:\SYSTEM\Setup\Status\SysprepStatus' -Name GeneralizationState -ErrorAction SilentlyContinue).GeneralizationState
-Write-Host "GeneralizationState = $genState (7 = generalized OK)"
-
-$errText = ''
-if (Test-Path "$panther\setuperr.log") { $errText = (Get-Content "$panther\setuperr.log" -Raw) }
-$hasErr = $errText -match '\[0x'
-
-if ($code -ne 0 -or $hasErr) {
-    Dump-PantherLogs
-    throw "sysprep /generalize did NOT complete (exit=$code, setuperr=$([bool]$hasErr)). Build aborted so a non-generalized eval golden is never shipped."
+# Authoritative success: exit 0 AND GeneralizationState=7 (fully generalized).
+if ($code -ne 0 -or $gs -ne 7) {
+    Write-Host '===== setupact tail 40 ====='; if(Test-Path "$panther\setupact.log"){Get-Content "$panther\setupact.log" -Tail 40}
+    throw "sysprep /generalize did NOT complete (exit=$code GeneralizationState=$gs, want exit=0 state=7). Build aborted so a non-generalized eval golden is never shipped."
 }
-
-Write-Host 'sysprep /generalize completed (setuperr clean).'
-Write-Host 'Reseal complete; packer will power off via shutdown_command.'
+Write-Host "sysprep /generalize completed (exit=0, GeneralizationState=7). Packer will power off via shutdown_command."

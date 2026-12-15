@@ -150,3 +150,58 @@ cscript //nologo C:\Windows\System32\slmgr.vbs /ato
 For Server 2022 Eval use the `ServerStandard`/`ServerDatacenter` GVLK with
 `dism /online /set-edition:ServerStandard`. If the lab is isolated from the corporate KMS,
 options are a pre-activated volume-license image from cloud ops or keep the eval + r2 reset.
+
+## sysprep /generalize: the NIC-teardown hang (fixed 2026-12-15)
+
+The eval goldens were never truly generalized, so Fabric Studio KVM clones showed
+"Windows License is expired" (0xC004F00F). Two independent failures were fixed:
+
+### 1. 0x3cf2 at generalize-validate
+`sysprep /generalize` aborts in `SysprepGeneralizeValidate` (AppxSysprep.dll) with
+`0x80073cf2` when a per-user Store app is "installed for a user but not provisioned
+for all users" (OneDriveSync, DesktopAppInstaller/winget, ...). `scripts/sysprep-eval.ps1`
+removes **only** per-user packages that are not frameworks, not system-signed, and not
+in the provisioned set. Do **not** deprovision frameworks (VCLibs/UI.Xaml) or
+system-signed packages — doing so makes *them* the "installed but not provisioned"
+blockers.
+
+### 2. The multi-hour "hang" = NIC teardown mid-generalize
+With 0x3cf2 cleared, generalize appeared to hang 40-90 min. Root cause: the PnP
+generalize pass (`sppnp.dll`) removes the network drivers in the middle of the
+generalize phase; every later provider that touches the network
+(`iphlpsvc`, `dmenrollengine`, `nlmsprep`, `slc`, ...) then blocks on serial network
+timeouts. It surfaced at different providers run-to-run, which looked like several
+different bugs.
+
+**Fix (one line of intent):** keep the NIC alive during generalize via
+`autounattend/sysprep/unattended.xml`:
+
+```xml
+<component name="Microsoft-Windows-PnpSysprep" ...>
+    <PersistAllDeviceInstalls>true</PersistAllDeviceInstalls>
+    <DoNotCleanUpNonPresentDevices>true</DoNotCleanUpNonPresentDevices>
+</component>
+```
+
+With the NIC persisted, every provider returns immediately and **generalize completes
+in ~30 s** (`Sysprep_succeeded.tag` created, exit 0, `GeneralizationState=7`). For a
+builder-KVM -> appliance-KVM golden (same virtio hardware) persisting device installs is
+also desirable. `sysprep-eval.ps1` hard-requires this flag and aborts if it is missing.
+
+Secondary: a false "hang" also came from running sysprep synchronously inside a WinRM
+provisioner — when PnP *did* tear the NIC down, WinRM died and packer waited on a dead
+channel until `winrm_timeout`. With `PersistAllDeviceInstalls=true` the NIC (and WinRM)
+survive, so the synchronous provisioner path works again.
+
+### Success criterion
+Authoritative success is `sysprep exit 0 AND GeneralizationState=7`. The
+`SYSPRP BCD: BiUpdateEfiEntry/BiExport* ... c000000d` lines in `setuperr.log` are a
+benign BCD->EFI-NVRAM export warning on the qemu/OVMF build and are **not** fatal.
+
+### Diagnosing a golden offline (no boot)
+```
+sudo qemu-nbd --read-only --connect=/dev/nbdN output/<golden>.qcow2
+sudo mount -t ntfs-3g -o ro,norecover /dev/nbdNp3 /mnt/win
+cat /mnt/win/Windows/System32/Sysprep/Panther/setupact.log   # last provider reached
+cat /mnt/win/Windows/Setup/State/State.ini                   # IMAGE_STATE_UNDEPLOYABLE = interrupted
+```
