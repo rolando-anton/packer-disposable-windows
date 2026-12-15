@@ -35,6 +35,27 @@ function Dump-PantherLogs {
 
 Write-Host '== Pre-sysprep cleanup (surgical: only unprovisioned per-user Store apps) =='
 
+# 0) Stop + disable the servicing/Store background services. On a fresh Win11
+#    eval these keep running (wuauserv/dosvc/bits downloading, AppXSvc/ClipSVC
+#    staging Store apps). If any is active when sysprep runs the generalize
+#    Appx pass, generalize churns one core for 40+ min and effectively hangs.
+#    Stopping them makes generalize complete in minutes.
+$svc = 'wuauserv','bits','dosvc','AppXSvc','ClipSVC','wlidsvc','InstallService'
+foreach ($s in $svc) {
+    try { Stop-Service -Name $s -Force -ErrorAction Stop; Write-Host "  stopped: $s" } catch { Write-Host "  (skip $s: $($_.Exception.Message))" }
+}
+foreach ($s in 'wuauserv','dosvc','InstallService') {
+    try { Set-Service -Name $s -StartupType Disabled -ErrorAction Stop } catch {}
+}
+# Block Store auto-update + content delivery so nothing re-stages mid-generalize.
+$wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+if (!(Test-Path $wu)) { New-Item -Path $wu -Force | Out-Null }
+New-ItemProperty -Path $wu -Name 'NoAutoUpdate' -Value 1 -PropertyType DWord -Force | Out-Null
+$st = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+if (!(Test-Path $st)) { New-Item -Path $st -Force | Out-Null }
+New-ItemProperty -Path $st -Name 'AutoDownload' -Value 2 -PropertyType DWord -Force | Out-Null
+Start-Sleep -Seconds 3
+
 # 1) Uninstall OneDrive (classic per-user straggler).
 foreach ($od in @("$Env:SystemRoot\SysWOW64\OneDriveSetup.exe","$Env:SystemRoot\System32\OneDriveSetup.exe")) {
     if (Test-Path $od) { try { Start-Process $od -ArgumentList '/uninstall' -Wait -ErrorAction Stop } catch {} }
